@@ -30,12 +30,13 @@ class ScannerTest {
     @Test void invalidJava() {
         assertThrows(IllegalStateException.class, () -> Scanner.analyze(Map.of("X.java","class {"),RULES));
     }
-    String commit(Repository repo, String guard) throws Exception {
+    String commit(Repository repo, String guard, String... parents) throws Exception {
         try(var ins = repo.newObjectInserter()) {
             var tree = new TreeFormatter();
             tree.append("Other.java", FileMode.REGULAR_FILE, ins.insert(Constants.OBJ_BLOB, source("").getBytes()));
             tree.append("Repo.java", FileMode.REGULAR_FILE, ins.insert(Constants.OBJ_BLOB, source(guard).getBytes()));
             var c = new CommitBuilder();
+            for (var parent : parents) c.addParentId(ObjectId.fromString(parent));
             var who = new PersonIdent("Test","test@example.org");
             c.setAuthor(who);
             c.setCommitter(who);
@@ -44,6 +45,24 @@ class ScannerTest {
             var id = ins.insert(c);
             ins.flush();
             return id.name();
+        }
+    }
+    @Test void pullRequestIncludesEarlierChangesAndExcludesTargetHistory() throws Exception {
+        try(var repo = new InMemoryRepository(new DfsRepositoryDescription("pr"))) {
+            var common = commit(repo,"if(cif==null)return;");
+            var target = commit(repo,"",common);
+            var first = commit(repo,"// first change",common);
+            var head = commit(repo,"",first);
+            var request = new ScanRequest("a/b",7,"synchronize","PR","feature","main",target,head);
+            assertEquals(common,request.comparisonBase(repo));
+            assertEquals(0,Scanner.scan(repo,target,head,RULES).files());
+            var report = Scanner.scan(repo,request.comparisonBase(repo),head,RULES);
+            assertEquals(1,report.issues().size());
+            var entry = new Server.Result("a",1,request,"FAIL",RULES,common,report);
+            assertEquals(entry,Server.JSON.readValue(Server.JSON.writeValueAsBytes(entry),Server.Result.class));
+            var unrelated = commit(repo,"// no parent");
+            var bad = new ScanRequest("a/b",9,"opened","","f","main",unrelated,head);
+            assertThrows(java.io.IOException.class,()->bad.comparisonBase(repo));
         }
     }
     @Test void deletedGuard() throws Exception {

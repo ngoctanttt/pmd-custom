@@ -18,12 +18,55 @@ public final class Server {
     static final ObjectMapper JSON = new ObjectMapper();
     static final List<String> RULES = List.of("NullGuard","ControllerEntity","EmptyCatchBlock");
     static final Path DATA = Path.of("data"), CONFIG = DATA.resolve("rules.json");
-    static final String SECRET = System.getenv("WEBHOOK_SECRET");
+    static final Map<String,String> ENV = settings(Path.of(".env"), System.getenv());
+    static final String SECRET = ENV.get("WEBHOOK_SECRET");
+
+    static Map<String,String> settings(Path file, Map<String,String> environment) {
+        var keys = Set.of("GITHUB_REPOS", "WEBHOOK_SECRET", "GITHUB_TOKEN");
+        var values = new HashMap<String,String>();
+        try {
+            if (Files.exists(file)) {
+                for (String line : Files.readAllLines(file, UTF_8)) {
+                    String[] pair = line.replace("\uFEFF", "").strip().split("=", 2);
+                    if (pair.length != 2 || !keys.contains(pair[0].strip())) continue;
+                    String value = pair[1].strip();
+                    if (value.length() >= 2 && (value.startsWith("\"") && value.endsWith("\"")
+                            || value.startsWith("'") && value.endsWith("'"))) {
+                        value = value.substring(1, value.length() - 1);
+                    }
+                    values.put(pair[0].strip(), value);
+                }
+            }
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException("Cannot read .env", e);
+        }
+        for (String key : keys) {
+            if (environment.containsKey(key)) values.put(key, environment.get(key));
+        }
+        return Map.copyOf(values);
+    }
     static final Set<String> REPOS = new TreeSet<>();
     static final ExecutorService WORKER = new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(32));
     static volatile Policy policy;
-    static final Map<String,Result> latest = new ConcurrentHashMap<>();
-    record Result(String sha, String state, Set<String> rules, Scanner.Report report) {}
+    static final Path REPORTS = DATA.resolve("reports");
+    record Result(String id, long time, ScanRequest request, String state, Set<String> rules,
+                  String comparisonBase, Scanner.Report report) {}
+    static volatile Result active;
+
+    static List<Result> history() throws java.io.IOException {
+        List<Result> entries = new ArrayList<>();
+        var current = active;
+        try (var paths = Files.list(REPORTS)) {
+            for (var path : paths.filter(p -> p.toString().endsWith(".json"))
+                    .sorted(Comparator.reverseOrder()).limit(100).toList()) {
+                var entry = JSON.readValue(path.toFile(), Result.class);
+                if (REPOS.contains(entry.request().repo()) && (current == null || !entry.id().equals(current.id())))
+                    entries.add(entry);
+            }
+        }
+        if (current != null) entries.add(0,current);
+        return entries;
+    }
     record Policy(Set<String> global, Map<String,Set<String>> services) {
         Set<String> effective(String repo) {
             var all = new TreeSet<>(global);
@@ -39,7 +82,8 @@ public final class Server {
 
     public static void main(String[] args) throws Exception {
         Files.createDirectories(DATA);
-        for (String raw : System.getenv().getOrDefault("GITHUB_REPOS","").split(",")) {
+        Files.createDirectories(REPORTS);
+        for (String raw : ENV.getOrDefault("GITHUB_REPOS","").split(",")) {
             String repo = raw.trim().toLowerCase(Locale.ROOT);
             if (repo.isEmpty()) continue;
             if (!repo.matches("[a-z0-9-]+/[a-z0-9_.-]+") || repo.endsWith("/.") || repo.endsWith("/.."))
@@ -54,7 +98,7 @@ public final class Server {
             var hook = HttpServer.create(new InetSocketAddress("127.0.0.1",8080),16);
             hook.createContext("/api/v1/webhooks/github", x -> handle(x,true));
             hook.start();
-            System.out.println("GitHub push receiver on 127.0.0.1:8080");
+            System.out.println("GitHub push and PR receiver on 127.0.0.1:8080");
         }
         var admin = HttpServer.create(new InetSocketAddress("127.0.0.1",8081),8);
         admin.createContext("/", x -> handle(x,false));
@@ -65,7 +109,7 @@ public final class Server {
     static void handle(HttpExchange x, boolean webhook) {
         try (x) {
             try {
-                if (webhook) push(x);
+                if (webhook) receive(x);
                 else admin(x);
             } catch (RejectedExecutionException ex) { send(x,503,"Queue full"); }
             catch (Exception ex) { send(x,400,"Invalid request or configuration"); }
@@ -79,7 +123,7 @@ public final class Server {
         return MessageDigest.isEqual(mac.doFinal(body), HexFormat.of().parseHex(signature.substring(7)));
     }
 
-    static void push(HttpExchange x) throws Exception {
+    static void receive(HttpExchange x) throws Exception {
         if (!x.getRequestMethod().equals("POST") || !x.getRequestURI().getPath().equals("/api/v1/webhooks/github")) {
             send(x,404,"POST only"); return;
         }
@@ -90,34 +134,52 @@ public final class Server {
         var json = JSON.readTree(bytes);
         String repo = json.path("repository").path("full_name").asText().toLowerCase(Locale.ROOT);
         if (!REPOS.contains(repo)) { send(x,403,"Repository not registered"); return; }
-        if (!"push".equals(headers.getFirst("X-GitHub-Event")) || !json.path("ref").asText().startsWith("refs/heads/")
-            || json.path("deleted").asBoolean()) { send(x,200,"Acknowledged"); return; }
-        String before = json.path("before").asText(), after = json.path("after").asText();
-        if (!ObjectId.isId(before) || !ObjectId.isId(after) || after.equals(ObjectId.zeroId().name())) {
-            send(x,400,"Invalid SHA"); return;
-        }
+        var job = ScanRequest.parse(repo,headers.getFirst("X-GitHub-Event"),json);
+        if (job == null) { send(x,200,"Acknowledged"); return; }
         var rules = policy.effective(repo);
-        WORKER.execute(() -> run(repo,before,after,rules));
-        send(x,202,Map.of("repository",repo,"sha",after));
+        var id = System.currentTimeMillis() + "-" + UUID.randomUUID();
+        WORKER.execute(() -> run(id,job,rules));
+        send(x,202,Map.of("repository",repo,"sha",job.head(),"pr",job.pr(),"id",id));
     }
 
-    static void run(String repo,String before,String after,Set<String> rules) {
-        latest.put(repo,new Result(after,"RUNNING",rules,null));
+    static void run(String id,ScanRequest job,Set<String> rules) {
+        var repo = job.repo();
+        long time = System.currentTimeMillis();
+        active = new Result(id,time,job,"RUNNING",rules,null,null);
+        Result result;
+        String base = null;
+        String stage = "Git";
         var dir = DATA.resolve("git").resolve(repo + ".git").toFile();
         try (Git git = dir.toPath().resolve("HEAD").toFile().exists() ? Git.open(dir)
                 : Git.init().setBare(true).setDirectory(dir).call()) {
+            var specs = new ArrayList<RefSpec>();
+            specs.add(new RefSpec("+refs/heads/*:refs/remotes/origin/*"));
+            // GitHub exposes fork PRs through the base repository too.
+            if (job.pr() > 0) specs.add(new RefSpec("+refs/pull/" + job.pr() + "/head:refs/pmd/pr/" + job.pr()));
             var fetch = git.fetch().setRemote("https://github.com/" + repo + ".git")
-                .setRefSpecs(new RefSpec("+refs/heads/*:refs/remotes/origin/*"))
+                .setRefSpecs(specs)
                 .setTagOpt(TagOpt.NO_TAGS).setTimeout(90);
-            String token = System.getenv("GITHUB_TOKEN");
+            String token = ENV.get("GITHUB_TOKEN");
             if (token != null && !token.isBlank()) fetch.setCredentialsProvider(new UsernamePasswordCredentialsProvider("x-access-token", token));
             fetch.call();
-            var report = Scanner.scan(git.getRepository(),before,after,rules);
-            latest.put(repo,new Result(after,report.issues().isEmpty()?"PASS":"FAIL",rules,report));
+            stage = "Comparison";
+            base = job.comparisonBase(git.getRepository());
+            stage = "PMD";
+            var report = Scanner.scan(git.getRepository(),base,job.head(),rules);
+            result = new Result(id,time,job,report.issues().isEmpty()?"PASS":"FAIL",rules,base,report);
         } catch (Exception ex) {
-            latest.put(repo,new Result(after,"ERROR · " + ex.getClass().getSimpleName(),rules,null));
+            result = new Result(id,time,job,"ERROR · " + stage + " · " + ex.getClass().getSimpleName(),rules,base,null);
         }
-        System.out.println(repo + " " + after + " " + latest.get(repo).state());
+        try {
+            Path tmp = REPORTS.resolve(id + ".tmp");
+            JSON.writeValue(tmp.toFile(),result);
+            Files.move(tmp,REPORTS.resolve(id + ".json"),StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.io.IOException e) {
+            System.err.println("Cannot save report " + id);
+        } finally {
+            active = null;
+        }
+        System.out.println(repo + " " + job.action() + " " + job.head() + " " + result.state());
     }
 
     static void admin(HttpExchange x) throws Exception {
@@ -128,7 +190,7 @@ public final class Server {
                 try(var in = Server.class.getResourceAsStream("/index.html")) {
                     send(x,200,in.readAllBytes());
                 }
-            } else if (path.equals("/state")) send(x,200,Map.of("rules",RULES,"repos",REPOS,"policy",policy,"results",latest));
+            } else if (path.equals("/state")) send(x,200,Map.of("rules",RULES,"repos",REPOS,"policy",policy,"history",history()));
             else send(x,404,"Missing");
             return;
         }
