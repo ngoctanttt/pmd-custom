@@ -1,0 +1,4 @@
+<ruleset name="EmptyCatchBlock" xmlns="http://pmd.sourceforge.net/ruleset/2.0.0">
+  <description>Shared quality checks</description>
+  <rule ref="category/java/errorprone.xml/EmptyCatchBlock"/>
+</ruleset>

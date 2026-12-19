@@ -1,0 +1,7 @@
+<ruleset name="NullGuard" xmlns="http://pmd.sourceforge.net/ruleset/2.0.0">
+  <description>Shared quality checks</description>
+  <rule name="NullGuard" language="java" class="quality.NullGuard" message="Check the value for null and return before setParameter">
+    <description>NullGuard</description>
+    <priority>2</priority>
+  </rule>
+</ruleset>

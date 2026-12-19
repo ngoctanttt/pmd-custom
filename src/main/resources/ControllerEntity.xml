@@ -1,0 +1,7 @@
+<ruleset name="ControllerEntity" xmlns="http://pmd.sourceforge.net/ruleset/2.0.0">
+  <description>Shared quality checks</description>
+  <rule name="ControllerEntity" language="java" class="quality.ControllerEntity" message="Use a DTO instead of an Entity in controller packages">
+    <description>ControllerEntity</description>
+    <priority>2</priority>
+  </rule>
+</ruleset>

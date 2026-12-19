@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PMD • Quản lý quy tắc</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:#19253a;font:15px/1.55 system-ui}
+header{background:#132139;color:white;padding:18px 6%;display:flex;align-items:center;gap:16px}
+header b{letter-spacing:2px;color:#7de4ce}header span{margin-left:auto;font-size:13px}
+main{width:min(1080px,92%);margin:36px auto}h1{font-size:29px;margin:0 0 20px}h2{margin:0;font-size:18px}
+section{padding:24px;background:white;border:1px solid #dae1ec;border-radius:14px;margin-bottom:18px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+button,select{font:inherit;font-weight:600;border:1px solid #ccd5e2;background:white;border-radius:8px;padding:9px 15px}
+button{background:#086955;color:white;border:0;cursor:pointer}button:hover{background:#095748}
+small,p{color:#52647b;font-size:14px}small{display:block}label{display:flex;align-items:center;gap:14px;padding:15px 0;border-top:1px solid #e6eaf1}
+input{accent-color:#087961;width:19px;height:19px}textarea{display:block;width:100%;min-height:160px;border:0;border-radius:9px;background:#152338;color:#cdf4e7;font:14px/1.7 Consolas,monospace;padding:18px;margin:16px 0}
+article{border-top:1px solid #eee;padding:12px 0;overflow-wrap:anywhere}output{color:#086955}li{font:14px/1.8 monospace;overflow-wrap:anywhere}
+</style>
+<header><b>PMD</b> Kiểm tra mã Java <span id="status"></span></header>
+<main><h1>Quản lý quy tắc</h1>
+<section><div class="row"><h2>Phạm vi áp dụng</h2><select id="scope" aria-label="Phạm vi"><option value="">Chung cho mọi repository</option></select></div>
+<p>Quy tắc chung luôn áp dụng. Chọn repository để bổ sung quy tắc riêng.</p>
+<div id="rules"></div><div class="row"><output id="note"></output><button id="save">Lưu quy tắc</button></div></section>
+<section><div class="row"><h2>Thử trên mã Java</h2><button id="run">Chạy PMD</button></div>
+<small>Áp dụng cấu hình đã lưu cho phạm vi đang chọn.</small>
+<textarea id="code" spellcheck="false" aria-label="Mã Java">class CustomerRepository {
+    void find(String cif) {
+        query.setParameter("cif", cif);
+    }
+}</textarea><div id="preview" aria-live="polite"></div></section>
+<section><h2>Lần quét GitHub gần nhất</h2><div id="results"></div></section></main>
+<script>
+const $=id=>document.getElementById(id);
+const help={NullGuard:'Yêu cầu return khi biến truyền vào setParameter có giá trị null.',ControllerEntity:'Cảnh báo kiểu có tên kết thúc bằng Entity trong package controller.',EmptyCatchBlock:'Phát hiện khối catch rỗng theo quy tắc chuẩn của PMD.'};
+function add(parent,tag,text){let el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
+let state;
+function draw(){
+ const repo=$('scope').value, p=state.policy;
+ $('rules').replaceChildren();$('note').textContent='';$('preview').replaceChildren();
+ for(const rule of state.rules){
+  let row=add($('rules'),'label',''), box=add(row,'input','');
+  box.type='checkbox';box.value=rule;box.disabled=!!repo&&p.global.includes(rule);
+  box.checked=box.disabled||(repo?p.services[repo]||[]:p.global).includes(rule);
+  let group=add(row,'div','');add(group,'b',rule+(box.disabled?' · Kế thừa':''));add(group,'small',help[rule]);
+ }
+}
+async function post(path,data){
+ const res=await fetch(path,{method:'POST',headers:{'X-Local':'1','Content-Type':'application/json'},body:JSON.stringify(data)});
+ if(!res.ok)throw Error();return res.json();
+}
+$('scope').onchange=draw;
+$('save').onclick=async()=>{
+ const p=structuredClone(state.policy),repo=$('scope').value;
+ const values=[...document.querySelectorAll('input:checked:not(:disabled)')].map(el=>el.value);
+ if(repo)p.services[repo]=values;else p.global=values;
+ try{await post('/rules',p);state.policy=p;draw();$('note').textContent='Đã lưu.'}
+ catch{$('note').textContent='Không lưu được. Mỗi repository cần ít nhất một quy tắc.'}
+};
+function show(parent,report){
+ add(parent,'strong',report.files+' file · '+report.issues.length+' vi phạm');
+ let list=add(parent,'ul','');
+ for(const issue of report.issues)add(list,'li',issue.file+':'+issue.line+' · '+issue.rule+' — '+issue.message);
+}
+$('run').onclick=async()=>{
+ const box=$('preview');box.textContent='Đang chạy…';
+ try{const report=await post('/preview',{repo:$('scope').value,source:$('code').value});box.replaceChildren();show(box,report)}
+ catch{box.textContent='Không phân tích được. Kiểm tra cú pháp Java và quy tắc đã chọn.'}
+};
+async function refresh(){
+ const data=await (await fetch('/state')).json();
+ if(!state){state=data;for(const repo of data.repos)$('scope').add(new Option(repo,repo));draw()}
+ $('status').textContent=data.repos.length?data.repos.length+' repository':'Chế độ thử cục bộ';
+ const box=$('results');box.replaceChildren();
+ if(!data.repos.length)add(box,'p','Đặt GITHUB_REPOS và WEBHOOK_SECRET rồi khởi động lại để nhận push.');
+ for(const repo of data.repos){
+  const r=data.results[repo],item=add(box,'article','');
+  add(item,'b',repo+' · '+(r?r.state:'Đang chờ push'));
+  if(r){add(item,'small',r.sha+' · '+r.rules.join(', '));if(r.report)show(item,r.report)}
+ }
+}
+refresh();setInterval(refresh,6000);
+</script></html>
