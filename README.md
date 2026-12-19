@@ -20,7 +20,7 @@ Truy cập http://127.0.0.1:8081 từ máy chạy server. Dùng đúng địa ch
    GITHUB_TOKEN=
    ```
 
-   Điền secret, thêm token nếu cần rồi chạy lại `./run.ps1`. Không commit `.env`.
+   Điền secret. Để PMD đăng report lên PR, tạo token có quyền repository `Pull requests: Read and write` rồi điền vào `GITHUB_TOKEN`. Không commit `.env`.
 
    Tạo chuỗi ngẫu nhiên ít nhất 32 ký tự bằng trình quản lý mật khẩu, lưu và dùng cùng giá trị khi cấu hình webhook. Token chỉ cấp Contents read cho đúng repository. Không dùng token làm webhook secret. Không lưu bí mật trong source hoặc gửi vào chat. Một instance dùng chung secret và token, chỉ gom các repo cùng miền tin cậy.
 2. Dùng reverse proxy HTTPS hoặc tunnel tin cậy chuyển tiếp POST /api/v1/webhooks/github tới http://127.0.0.1:8080/api/v1/webhooks/github, giữ nguyên body và header. Giới hạn tốc độ và timeout ở proxy. Không public cổng 8081. Dashboard không đăng nhập, chỉ dành cho máy cá nhân tin cậy.

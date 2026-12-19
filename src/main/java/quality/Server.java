@@ -8,7 +8,9 @@ import org.eclipse.jgit.transport.*;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.net.*;
+import java.net.http.*;
 import java.nio.file.*;
+import java.io.IOException;
 import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
@@ -20,6 +22,8 @@ public final class Server {
     static final Path DATA = Path.of("data"), CONFIG = DATA.resolve("rules.json");
     static final Map<String,String> ENV = settings(Path.of(".env"), System.getenv());
     static final String SECRET = ENV.get("WEBHOOK_SECRET");
+    static final String GITHUB_TOKEN = ENV.get("GITHUB_TOKEN");
+    static final String COMMENT_MARKER = "<!-- github-pmd-report -->";
 
     static Map<String,String> settings(Path file, Map<String,String> environment) {
         var keys = Set.of("GITHUB_REPOS", "WEBHOOK_SECRET", "GITHUB_TOKEN");
@@ -167,6 +171,10 @@ public final class Server {
             stage = "PMD";
             var report = Scanner.scan(git.getRepository(),base,job.head(),rules);
             result = new Result(id,time,job,report.issues().isEmpty()?"PASS":"FAIL",rules,base,report);
+            if (job.pr() > 0 && GITHUB_TOKEN != null && !GITHUB_TOKEN.isBlank()) {
+                try { publishPullRequestComment(job, result); }
+                catch (Exception ex) { System.err.println("Cannot publish PR report: " + ex.getClass().getSimpleName()); }
+            }
         } catch (Exception ex) {
             result = new Result(id,time,job,"ERROR · " + stage + " · " + ex.getClass().getSimpleName(),rules,base,null);
         }
@@ -180,6 +188,26 @@ public final class Server {
             active = null;
         }
         System.out.println(repo + " " + job.action() + " " + job.head() + " " + result.state());
+    }
+
+    static void publishPullRequestComment(ScanRequest job, Result result) throws Exception {
+        var body = new StringBuilder(COMMENT_MARKER).append("\n## PMD ").append(result.state()).append("\n\n")
+                .append("Commit `").append(job.head(), 0, 12).append("` · ").append(result.report().files())
+                .append(" Java file(s) · ").append(result.report().issues().size()).append(" violation(s)\n\n");
+        if (result.report().issues().isEmpty()) body.append("No PMD violations found.");
+        else {
+            body.append("| File | Line | Rule | Message |\n|---|---:|---|---|\n");
+            for (var issue : result.report().issues())
+                body.append('|').append(issue.file()).append('|').append(issue.line()).append('|')
+                        .append(issue.rule()).append('|').append(issue.message().replace("|","/")).append("|\\n");
+        }
+        var client = HttpClient.newHttpClient();
+        var request = HttpRequest.newBuilder(URI.create("https://api.github.com/repos/" + job.repo() + "/issues/" + job.pr() + "/comments"))
+                .header("Accept", "application/vnd.github+json").header("Authorization", "Bearer " + GITHUB_TOKEN)
+                .header("X-GitHub-Api-Version", "2022-11-28").header("User-Agent", "github-pmd")
+                .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(Map.of("body", body.toString())), UTF_8)).build();
+        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() / 100 != 2) throw new IOException("GitHub comments API HTTP " + response.statusCode());
     }
 
     static void admin(HttpExchange x) throws Exception {
