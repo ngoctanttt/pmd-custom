@@ -182,12 +182,34 @@ public final class Server {
             Path tmp = REPORTS.resolve(id + ".tmp");
             JSON.writeValue(tmp.toFile(),result);
             Files.move(tmp,REPORTS.resolve(id + ".json"),StandardCopyOption.ATOMIC_MOVE);
+            saveHtmlReport(result);
         } catch (java.io.IOException e) {
             System.err.println("Cannot save report " + id);
         } finally {
             active = null;
         }
         System.out.println(repo + " " + job.action() + " " + job.head() + " " + result.state());
+    }
+
+    static void saveHtmlReport(Result result) throws IOException {
+        var rows = new StringBuilder();
+        if (result.report() != null) for (var issue : result.report().issues()) {
+            rows.append("<tr><td>").append(html(issue.file())).append("</td><td>").append(issue.line())
+                    .append("</td><td>").append(html(issue.rule())).append("</td><td>")
+                    .append(html(issue.message())).append("</td></tr>");
+        }
+        String template = "<!doctype html><html lang=\"vi\"><meta charset=\"utf-8\"><title>PMD report</title>"
+                + "<style>body{font:15px system-ui;margin:36px;color:#18253a}h1{color:#086955}table{border-collapse:collapse;width:100%}th,td{padding:10px;border:1px solid #dbe2ea;text-align:left}th{background:#edf5f2}.pass{color:#087961}.fail{color:#b33226}</style>"
+                + "<h1>PMD report</h1><p><b>Repository:</b> " + html(result.request().repo())
+                + "<br><b>Event:</b> " + html(result.request().action()) + (result.request().pr() > 0 ? " · PR #" + result.request().pr() : "")
+                + "<br><b>Commit:</b> " + html(result.request().head()) + "<br><b>Status:</b> <strong class='" + (result.state().equals("PASS") ? "pass" : "fail") + "'>" + html(result.state()) + "</strong></p>"
+                + (rows.length() == 0 ? "<p class='pass'>Không có vi phạm.</p>" : "<table><thead><tr><th>File</th><th>Line</th><th>Rule</th><th>Message</th></tr></thead><tbody>" + rows + "</tbody></table>")
+                + "</html>";
+        Files.writeString(REPORTS.resolve(result.id() + ".html"), template, UTF_8);
+    }
+
+    static String html(String value) {
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
     }
 
     static void publishPullRequestComment(ScanRequest job, Result result) throws Exception {
@@ -219,6 +241,13 @@ public final class Server {
                     send(x,200,in.readAllBytes());
                 }
             } else if (path.equals("/state")) send(x,200,Map.of("rules",RULES,"repos",REPOS,"policy",policy,"history",history()));
+            else if (path.startsWith("/reports/") && path.endsWith(".html")) {
+                var name = path.substring("/reports/".length());
+                if (!name.matches("[0-9a-f-]+\\.html")) { send(x,404,"Missing"); return; }
+                var file = REPORTS.resolve(name).normalize();
+                if (!file.startsWith(REPORTS) || !Files.exists(file)) { send(x,404,"Missing"); return; }
+                send(x,200,Files.readAllBytes(file));
+            }
             else send(x,404,"Missing");
             return;
         }
