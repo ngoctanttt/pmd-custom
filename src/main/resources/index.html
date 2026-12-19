@@ -28,6 +28,8 @@ details[open]{background:#f7f9fb;padding:12px}details p{margin:8px 0}
 <section><div class="row"><h2>Phạm vi áp dụng</h2><select id="scope" aria-label="Phạm vi"><option value="">Chung cho mọi repository</option></select></div>
 <p>Quy tắc chung luôn áp dụng. Chọn repository để bổ sung quy tắc riêng.</p>
 <div id="rules"></div><div class="row"><output id="note"></output><button id="save">Lưu quy tắc</button></div></section>
+<section><div class="row"><h2>Rule đang áp dụng</h2><span id="ruleCount"></span></div>
+<p>Các rule trong phạm vi đã chọn, kèm ví dụ vi phạm và ví dụ hợp lệ.</p><div id="catalog"></div></section>
 <section><div class="row"><h2>Thử trên mã Java</h2><button id="run">Chạy PMD</button></div>
 <small>Áp dụng cấu hình đã lưu cho phạm vi đang chọn.</small>
 <textarea id="code" spellcheck="false" aria-label="Mã Java">class CustomerRepository {
@@ -38,7 +40,7 @@ details[open]{background:#f7f9fb;padding:12px}details p{margin:8px 0}
 </main>
 <script>
 const $=id=>document.getElementById(id);
-const help={NullGuard:'Yêu cầu return khi biến truyền vào setParameter có giá trị null.',ControllerEntity:'Cảnh báo kiểu có tên kết thúc bằng Entity trong package controller.',EmptyCatchBlock:'Phát hiện khối catch rỗng theo quy tắc chuẩn của PMD.'};
+const help={NullGuard:{level:'SYSTEM',description:'Yêu cầu kiểm tra null và return trước khi truyền biến vào setParameter.',bad:'query.setParameter("cif", cif);',good:'if (cif == null) return;\nquery.setParameter("cif", cif);'},ControllerEntity:{level:'SYSTEM',description:'Không để Controller phụ thuộc trực tiếp vào kiểu Entity.',bad:'package app.controller;\nCustomerEntity customer;',good:'package app.controller;\nCustomerResponse response;'},EmptyCatchBlock:{level:'DEFAULT',description:'Không để khối catch rỗng làm mất lỗi.',bad:'try { save(); } catch (Exception e) { }',good:'try { save(); } catch (Exception e) {\n    log.error("Save failed", e);\n}'}};
 function add(parent,tag,text){let el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
 let state;
 function draw(){
@@ -48,8 +50,19 @@ function draw(){
   let row=add($('rules'),'label',''), box=add(row,'input','');
   box.type='checkbox';box.value=rule;box.disabled=!!repo&&p.global.includes(rule);
   box.checked=box.disabled||(repo?p.services[repo]||[]:p.global).includes(rule);
-  let group=add(row,'div','');add(group,'b',rule+(box.disabled?' · Kế thừa':''));add(group,'small',help[rule]);
+  let group=add(row,'div','');add(group,'b',rule+(box.disabled?' · Kế thừa':''));add(group,'small',help[rule].description);
  }
+ drawCatalog();
+}
+function drawCatalog(){
+ const repo=$('scope').value,p=state.policy,active=new Set(repo?[...(p.global||[]),...(p.services[repo]||[])]:p.global||[]),box=$('catalog');box.replaceChildren();
+ const levels=['SYSTEM','DEFAULT','CUSTOM'];
+ for(const level of levels){const group=state.rules.filter(r=>active.has(r)&&help[r].level===level);if(!group.length)continue;const heading=add(box,'h3',level+' RULES');heading.style.color=level==='SYSTEM'?'#8d3b00':level==='DEFAULT'?'#1461aa':'#086955';
+ for(const rule of group){const d=add(box,'details','');d.open=true;const s=add(d,'summary','');add(s,'b',rule);add(s,'small',help[rule].description);const grid=add(d,'div','');grid.style.display='grid';grid.style.gridTemplateColumns='1fr 1fr';grid.style.gap='12px';
+  const bad=add(grid,'div','');add(bad,'small','Ví dụ vi phạm');const bc=add(bad,'pre',help[rule].bad);bc.style.background='#fff0ef';bc.style.padding='12px';bc.style.whiteSpace='pre-wrap';
+  const good=add(grid,'div','');add(good,'small','Ví dụ hợp lệ');const gc=add(good,'pre',help[rule].good);gc.style.background='#edf8f4';gc.style.padding='12px';gc.style.whiteSpace='pre-wrap';
+ }}
+ $('ruleCount').textContent=active.size+' rule active';
 }
 async function post(path,data){
  const res=await fetch(path,{method:'POST',headers:{'X-Local':'1','Content-Type':'application/json'},body:JSON.stringify(data)});
@@ -97,6 +110,7 @@ function renderReports(){
   add(s,'small',new Date(r.time).toLocaleString('vi-VN')+' · '+sha+' · '+q.action+
       (r.report?' · '+r.report.files+' file Java · '+r.report.issues.length+' vi phạm':''));
   if(q.pr)link(d,q.branch+' → '+q.target+' · Mở PR #'+q.pr,root+'/pull/'+q.pr);
+  link(d,'Mở báo cáo HTML', '/reports/'+r.id+'.html');
   const range=add(d,'p','Commit được quét · ');
   link(range,q.head,root+'/commit/'+q.head);
   if(r.comparisonBase)add(d,'small',/^0+$/.test(r.comparisonBase)?'Quét toàn bộ cây mã':'So sánh từ '+r.comparisonBase);
